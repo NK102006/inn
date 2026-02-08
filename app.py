@@ -43,8 +43,6 @@ microphone = None
 present_count = 0
 absent_count = 0
 LOCKED_ABSENT = "LOCKED ABSENT"
-expression_buffer = []
-
 
 def init_db():
     conn = sqlite3.connect(DB_PATH)
@@ -83,6 +81,16 @@ def set_attendance(userid, status):
     total_absent = c.fetchone()[0]
     c.execute('SELECT id, status, is_locked FROM attendance WHERE userid=? AND date=?', (userid, today_str))
     row = c.fetchone()
+    # if total_absent >= 3:
+    #     if row:
+    #         c.execute('UPDATE attendance SET status="Absent", is_locked=1, last_updated=? WHERE id=?', (now_str, row[0]))
+    #     else:
+    #         c.execute('INSERT INTO attendance (userid, date, status, last_updated, is_locked) VALUES (?, ?, "Absent", ?, 1)',
+    #                   (userid, today_str, now_str))
+    # print(f"🔒 LOCKED {userid} - {total_absent} total absences!")
+    # conn.commit()
+    # conn.close()
+    # return False
     if row:
         record_id, _, is_locked = row
         if is_locked == 1:
@@ -177,12 +185,12 @@ init_speech_db()
 
 # Camera & ML setup (unchanged from your code)
 camera = cv2.VideoCapture(0)
-DETECT_WIDTH, DETECT_HEIGHT = 320, 400
+DETECT_WIDTH, DETECT_HEIGHT = 320, 240
 DISPLAY_WIDTH, DISPLAY_HEIGHT = 640, 480
 camera.set(cv2.CAP_PROP_FRAME_WIDTH, DISPLAY_WIDTH)
 camera.set(cv2.CAP_PROP_FRAME_HEIGHT, DISPLAY_HEIGHT)
 
-# face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
 smile_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_smile.xml')
 eye_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_eye.xml')
 
@@ -190,23 +198,14 @@ mp_hands = mp.solutions.hands
 hands = mp_hands.Hands(min_detection_confidence=0.7)
 mp_draw = mp.solutions.drawing_utils
 
-# ================= MediaPipe Face Detection (NEW) =================
-mp_face = mp.solutions.face_detection
-face_detector = mp_face.FaceDetection(
-    model_selection=0,          # short range, faster
-    min_detection_confidence=0.6
-)
-# ================================================================
-
 # Global state
 face_detected = False
 expression = "neutral"
 gesture = "none"
 current_filter = "normal"
-CURRENT_USERID=""
 filters = ["normal", "bw", "red", "blur", "cartoon"]
+CURRENT_USERID='' 
 attendance_status = "Absent"
-
 
 # Your existing functions (fingers_up, detect_gesture, filters - unchanged)
 def fingers_up(hand, hand_label):
@@ -273,50 +272,25 @@ def generate_frames():
             session_start = today_str
         
         small_frame = cv2.resize(frame, (DETECT_WIDTH, DETECT_HEIGHT))
+        gray_small = cv2.cvtColor(small_frame, cv2.COLOR_BGR2GRAY)
         rgb_small = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
-        face_detected = False
-        expression = "😐 Neutral"
+        
+        faces = face_cascade.detectMultiScale(gray_small, 1.3, 5)
+        face_detected = len(faces) > 0
+        expression = "neutral"
+        
+        for (x, y, w, h) in faces:
+            x, y, w, h = int(x*DISPLAY_WIDTH/DETECT_WIDTH), int(y*DISPLAY_HEIGHT/DETECT_HEIGHT), \
+                        int(w*DISPLAY_WIDTH/DETECT_WIDTH), int(h*DISPLAY_HEIGHT/DETECT_HEIGHT)
+            roi_gray = cv2.cvtColor(frame[y:y+h, x:x+w], cv2.COLOR_BGR2GRAY)
+            smiles = smile_cascade.detectMultiScale(roi_gray, 1.8, 20)
+            eyes = eye_cascade.detectMultiScale(roi_gray, 1.3, 10)
 
-        results = face_detector.process(rgb_small)
-
-        if results.detections:
-            face_detected = True
-
-            for detection in results.detections:
-                bbox = detection.location_data.relative_bounding_box
-
-                x = int(bbox.xmin * DISPLAY_WIDTH)
-                y = int(bbox.ymin * DISPLAY_HEIGHT)
-                w = int(bbox.width * DISPLAY_WIDTH)
-                h = int(bbox.height * DISPLAY_HEIGHT)
-                # 🔥 Increase height (padding)
-                extra_h = int(h * 0.35)   # 35% taller (change value)
-                y = max(0, y - extra_h//2)
-                h = h + extra_h
-
-                roi_gray = cv2.cvtColor(frame[y:y+h, x:x+w], cv2.COLOR_BGR2GRAY)
-                smiles = smile_cascade.detectMultiScale(roi_gray, 1.5, 10)
-                eyes = eye_cascade.detectMultiScale(roi_gray, 1.3, 8)
-
-                face_area = w * h
-                ratio = face_area / (DISPLAY_WIDTH * DISPLAY_HEIGHT)
-
-                if len(smiles) > 0:
-                    expression = "😀 Smile"
-                elif len(eyes) == 1:
-                    expression = "😉 Wink"
-                elif ratio < 0.05:
-                    expression = "📏 Move Closer"
-                elif ratio > 0.18:
-                    expression = "😮 Stunned"
-                else:
-                    expression = "😐 Neutral"
-                cv2.rectangle(frame, (x, y), (x+w, y+h), (0, 255, 0), 2)
-
-            expression_buffer.append(expression)
-            if len(expression_buffer) > 8:
-                expression_buffer.pop(0)
-            expression = max(set(expression_buffer), key=expression_buffer.count)
+            if len(smiles)>0: expression = "Smile 😊"
+            elif len(eyes)==0: expression = "Angry 😠"
+            elif len(eyes)==1: expression = "Sad 😞"
+            elif len(eyes)>=2 and h>180: expression = "Stunned 😲"
+            cv2.rectangle(frame, (x,y), (x+w,y+h), (0,255,0), 2)
         
         new_status = "Present" if face_detected else "Absent"
         if new_status == "Present":
@@ -400,7 +374,6 @@ def send_otp():
         }), 400
     
     email = request.form.get("email")
-    username = email.split("@")[0]
     
     # ✅ NULL CHECK BEFORE STRIP
     if not email:  # None, empty string, or whitespace
@@ -425,10 +398,11 @@ def send_otp():
     session['email'] = email
     session['otp_time'] = time.time()
     session['otp_attempts'] = 0
-    session['username'] = username
 
+    username = email.split("@")[0]
+    session['username']=username
     global CURRENT_USERID
-    CURRENT_USERID = username
+    CURRENT_USERID=username
     
     print(f"🔢 Generated OTP: {otp} for {email}")
     
@@ -531,8 +505,8 @@ def verify_otp():
 # ADD THIS MISSING resend_otp ROUTE
 @app.route('/resend-otp', methods=['POST'])
 def resend_otp():
-    # if not request.form:
-    #     return jsonify({'success': False, 'message': '❌ No form data!'}), 400
+    if not request.form:
+        return jsonify({'success': False, 'message': '❌ No form data!'}), 400
     
     email = request.form.get('email') or session.get('email')
     if not email:
@@ -549,6 +523,7 @@ def resend_otp():
     session['email'] = email
     session['otp_time'] = time.time()
     session['otp_attempts'] = 0
+    
     
     print(f"🔄 RESENT OTP: {otp} for {email}")
     
@@ -627,7 +602,7 @@ def speech_records():
     html += '<h2>🎤 Speech Records (Last 50)</h2>'
     html += '<table><tr><th>ID</th><th>Date</th><th>Time</th><th>Text</th></tr>'
     for r in rows:
-        html += f'<tr><td>{r[0]}</td><td>{r[1]}</td><td>{r[2][11:]}</td><td>{r[3][:80]}...</td></tr>'
+        html += f'<tr><td>{r[0]}</td><td>{r[1]}</td><td>{r[2]}</td><td>{r[3][:80]}...</td></tr>'
     html += '</table></body></html>'
     return html
 
